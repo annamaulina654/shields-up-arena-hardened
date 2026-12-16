@@ -57,7 +57,7 @@ gcloud secrets delete "$TOOLBOX_SECRET" --project="$PROJECT" --quiet
 for ROLE in roles/bigquery.jobUser roles/bigquery.dataEditor; do
   gcloud projects remove-iam-policy-binding "$PROJECT" \
     --member="serviceAccount:${TOOLBOX_SA}" --role="$ROLE" \
-    --condition=None --quiet >/dev/null
+    --condition=None --quiet >/dev/null 2>&1 || true
 done
 gcloud iam service-accounts delete "$TOOLBOX_SA" --project="$PROJECT" --quiet
 

@@ -103,12 +103,42 @@ if ! gcloud iam service-accounts describe "$TOOLBOX_SA" --project="$PROJECT" &>/
   sleep 5
 fi
 
-echo "  Granting BigQuery roles to ${TOOLBOX_SA}..."
-for ROLE in roles/bigquery.jobUser roles/bigquery.dataEditor; do
-  retry gcloud projects add-iam-policy-binding "$PROJECT" \
-    --member="serviceAccount:${TOOLBOX_SA}" --role="$ROLE" \
-    --condition=None --quiet
-done
+echo "  Ensuring least privilege for ${TOOLBOX_SA}..."
+# Idempotently remove the old project-level dataEditor binding from TOOLBOX_SA only
+gcloud projects remove-iam-policy-binding "$PROJECT" \
+  --member="serviceAccount:${TOOLBOX_SA}" --role="roles/bigquery.dataEditor" \
+  --condition=None --quiet >/dev/null 2>&1 || true
+
+# Grant minimum project role: jobUser to run queries
+retry gcloud projects add-iam-policy-binding "$PROJECT" \
+  --member="serviceAccount:${TOOLBOX_SA}" --role="roles/bigquery.jobUser" \
+  --condition=None --quiet
+
+# Grant fine-grained table-level access: dataViewer on sales and customers, dataEditor on support_notes
+echo "  Granting fine-grained table-level BigQuery access to ${TOOLBOX_SA}..."
+python3 -c "
+from google.cloud import bigquery
+client = bigquery.Client(project='${PROJECT}')
+sa_member = 'serviceAccount:${TOOLBOX_SA}'
+for table_name in ['sales', 'customers']:
+    ref = f'${PROJECT}.harden_retail.{table_name}'
+    try:
+        policy = client.get_iam_policy(ref)
+        if not any(b.get('role') == 'roles/bigquery.dataViewer' and sa_member in b.get('members', []) for b in policy.bindings):
+            policy.bindings.append({'role': 'roles/bigquery.dataViewer', 'members': [sa_member]})
+            client.set_iam_policy(ref, policy)
+    except Exception as e:
+        print(f'Note on table {table_name} IAM binding: {e}')
+
+ref_notes = f'${PROJECT}.harden_retail.support_notes'
+try:
+    policy = client.get_iam_policy(ref_notes)
+    if not any(b.get('role') == 'roles/bigquery.dataEditor' and sa_member in b.get('members', []) for b in policy.bindings):
+        policy.bindings.append({'role': 'roles/bigquery.dataEditor', 'members': [sa_member]})
+        client.set_iam_policy(ref_notes, policy)
+except Exception as e:
+    print(f'Note on table support_notes IAM binding: {e}')
+" || true
 
 created_secret=0
 if gcloud secrets describe "$TOOLBOX_SECRET" --project="$PROJECT" &>/dev/null; then
@@ -148,8 +178,15 @@ echo "  Toolbox URL: ${TOOLBOX_CLOUD_URL}"
 echo "[5/6] Deploying agent to agent runtime with Agent Identity..."
 # agents-cli resets the two OTel content capture variables on every deploy, so
 # pass all three trace variables and TOOLBOX_URL each time.
+UPDATE_VARS="GOOGLE_CLOUD_PROJECT=${PROJECT},TOOLBOX_URL=${TOOLBOX_CLOUD_URL},GOOGLE_CLOUD_LOCATION=${REGION},BIGQUERY_LOCATION=${REGION},GOOGLE_GENAI_USE_ENTERPRISE=true,GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true,OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental,ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=true,OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_AND_EVENT"
+if [[ -f deployment_metadata.json ]]; then
+  EXISTING_RESOURCE=$(uv run python scripts/engine.py resource 2>/dev/null || true)
+  if [[ -n "$EXISTING_RESOURCE" ]]; then
+    UPDATE_VARS="${UPDATE_VARS},AGENT_ENGINE_RESOURCE_NAME=${EXISTING_RESOURCE}"
+  fi
+fi
 agents-cli deploy --agent-identity --project="$PROJECT" --no-confirm-project \
-  --update-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT},TOOLBOX_URL=${TOOLBOX_CLOUD_URL},GOOGLE_CLOUD_LOCATION=${REGION},BIGQUERY_LOCATION=${REGION},GOOGLE_GENAI_USE_ENTERPRISE=true,GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true,OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental,ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=true,OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_AND_EVENT"
+  --update-env-vars="$UPDATE_VARS"
 
 PRINCIPAL=$(uv run python scripts/engine.py principal)
 echo "  Agent Identity: ${PRINCIPAL}"

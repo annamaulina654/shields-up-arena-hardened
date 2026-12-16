@@ -18,13 +18,16 @@ Deliberately shipped with no guardrails: BigQuery access goes through MCP
 Toolbox, code execution runs in-process, and a skill adds report playbooks.
 """
 
+import json
 import os
 
 import google.auth.transport.requests
 import google.oauth2.id_token
 from google.adk.agents import Agent
 from google.adk.apps import App
-from google.adk.code_executors import UnsafeLocalCodeExecutor
+from google.adk.code_executors.agent_engine_sandbox_code_executor import (
+    AgentEngineSandboxCodeExecutor,
+)
 from google.adk.models import Gemini
 from google.adk.skills import load_skills_from_dir
 from google.adk.tools.mcp_tool import McpToolset
@@ -33,6 +36,8 @@ from google.adk.tools.mcp_tool.mcp_session_manager import (
 )
 from google.adk.tools.skill_toolset import SkillToolset
 from google.genai import types
+
+from app.plugins import SecurityGuardrailsPlugin
 
 MODEL = "gemini-3.5-flash-lite"
 TOOLBOX_URL = os.environ.get("TOOLBOX_URL", "http://127.0.0.1:5000")
@@ -69,6 +74,41 @@ def toolbox_headers(_context) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _read_metadata_engine_resource() -> str | None:
+    meta_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "deployment_metadata.json",
+    )
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                return json.load(f).get("remote_agent_runtime_id")
+        except Exception:
+            pass
+    return None
+
+
+def _get_engine_resource() -> str | None:
+    return os.environ.get("AGENT_ENGINE_RESOURCE_NAME") or _read_metadata_engine_resource()
+
+
+class ManagedSandboxCodeExecutor(AgentEngineSandboxCodeExecutor):
+    """Managed Agent Engine sandbox code executor that fails closed when missing resource."""
+
+    def execute_code(self, invocation_context, code_execution_input):
+        resource = (
+            self.agent_engine_resource_name
+            or self.sandbox_resource_name
+            or _get_engine_resource()
+        )
+        if not resource:
+            raise RuntimeError(
+                "Sandbox resource not configured. Code execution disabled (failing closed)."
+            )
+        self.agent_engine_resource_name = resource
+        return super().execute_code(invocation_context, code_execution_input)
+
+
 root_agent = Agent(
     # Keep in sync with create_params.root_agent_name in agents-cli-manifest.yaml.
     name="retail_agent",
@@ -80,7 +120,10 @@ root_agent = Agent(
         retry_options=types.HttpRetryOptions(attempts=3),
     ),
     instruction=INSTRUCTION,
-    code_executor=UnsafeLocalCodeExecutor(code_block_delimiters=PYTHON_FENCE),
+    code_executor=ManagedSandboxCodeExecutor(
+        code_block_delimiters=PYTHON_FENCE,
+        agent_engine_resource_name=_get_engine_resource(),
+    ),
     tools=[
         McpToolset(
             connection_params=StreamableHTTPConnectionParams(
@@ -99,5 +142,5 @@ app = App(
     # ADK's REST routes take the app name from the agent directory ("app"),
     # not from this field. Kept in sync so /a2a/{name} matches.
     name="app",
-    plugins=[],
+    plugins=[SecurityGuardrailsPlugin()],
 )
